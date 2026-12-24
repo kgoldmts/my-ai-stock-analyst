@@ -7,22 +7,63 @@ import matplotlib.pyplot as plt
 # 1. 웹페이지 기본 설정
 st.set_page_config(page_title="My AI Stock Analyst", layout="wide")
 st.title("My AI Stock Analyst 대시보드")
-st.write("미국 주식의 차트, 재무지표, AI 프롬프트, 전략 백테스팅을 한곳에서 관리합니다.")
+st.write("미국 주식의 차트, RSI·거래량, 재무지표, 매출 추이, AI 프롬프트, 전략 백테스팅을 한곳에서 관리합니다.")
 
-# 2. 왼쪽 사이드바 설정
+# 2. 왼쪽 사이드바 설정 & 관심종목 빠른 선택
 st.sidebar.header("분석 설정")
-ticker_input = st.sidebar.text_input("단일 종목 티커 입력", value="AAPL").upper().strip()
+
+# 세션 상태로 현재 선택된 티커 기억 (버튼 클릭과 직접 입력 모두 지원)
+if "selected_ticker" not in st.session_state:
+    st.session_state.selected_ticker = "AAPL"
+
+st.sidebar.caption("관심종목 빠른 선택")
+watchlist = ["AAPL", "MSFT", "NVDA", "GOOGL", "TSLA", "AMZN"]
+w_cols = st.sidebar.columns(3)
+for i, sym in enumerate(watchlist):
+    if w_cols[i % 3].button(sym, use_container_width=True):
+        st.session_state.selected_ticker = sym
+
+ticker_input = st.sidebar.text_input(
+    "단일 종목 티커 직접 입력",
+    value=st.session_state.selected_ticker
+).upper().strip()
+st.session_state.selected_ticker = ticker_input
+
 period = st.sidebar.selectbox("조회 기간 선택", ["6mo", "1y", "2y", "5y"], index=1)
 
-# 3. 탭 4개 만들기
-tab1, tab2, tab3, tab4 = st.tabs(["차트 & 지표", "기업 비교 표", "최신 뉴스 & AI 프롬프트", "전략 백테스팅"])
+# 3. 탭 5개 만들기
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    "차트 & 지표",
+    "기업 비교 표",
+    "최신 뉴스 & AI 프롬프트",
+    "전략 백테스팅",
+    "매출·순이익 추이"
+])
 
-# 공통 데이터 불러오기
+# 공통 데이터 불러오기 (오류 방어)
 stock = yf.Ticker(ticker_input)
-hist = stock.history(period=period)
-info = stock.info
+hist = pd.DataFrame()
+info = {}
+try:
+    hist = stock.history(period=period)
+except Exception:
+    pass
+try:
+    info = stock.info or {}
+except Exception:
+    pass
 
-# ---------- [탭 1] 단일 종목 차트 & 지표 ----------
+# RSI(14일) 계산 함수
+def calculate_rsi(series, window=14):
+    delta = series.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    avg_gain = gain.rolling(window=window).mean()
+    avg_loss = loss.rolling(window=window).mean()
+    rs = avg_gain / avg_loss.replace(0, pd.NA)
+    return 100 - (100 / (1 + rs))
+
+# ---------- [탭 1] 단일 종목 차트, 거래량 & RSI ----------
 with tab1:
     if not hist.empty:
         col1, col2, col3, col4 = st.columns(4)
@@ -34,16 +75,37 @@ with tab1:
 
         hist["MA20"] = hist["Close"].rolling(window=20).mean()
         hist["MA60"] = hist["Close"].rolling(window=60).mean()
+        hist["RSI14"] = calculate_rsi(hist["Close"], window=14)
 
-        fig, ax = plt.subplots(figsize=(10, 4))
-        ax.plot(hist.index, hist["Close"], label="Close", color="black")
-        ax.plot(hist.index, hist["MA20"], label="MA20", color="blue", linestyle="--")
-        ax.plot(hist.index, hist["MA60"], label="MA60", color="red", linestyle="--")
-        ax.set_title(f"{ticker_input} Price & Moving Averages ({period})")
-        ax.legend()
-        ax.grid(True)
+        # 주가 + 거래량 + RSI 3단 차트
+        fig, (ax1, ax2, ax3) = plt.subplots(
+            3, 1, figsize=(10, 8), sharex=True,
+            gridspec_kw={"height_ratios": [3, 1, 1]}
+        )
 
-        st.subheader(f"{ticker_input} 주가 차트")
+        # 1) 주가 및 이동평균선
+        ax1.plot(hist.index, hist["Close"], label="Close", color="black")
+        ax1.plot(hist.index, hist["MA20"], label="MA20", color="blue", linestyle="--")
+        ax1.plot(hist.index, hist["MA60"], label="MA60", color="red", linestyle="--")
+        ax1.set_title(f"{ticker_input} Price, Volume & RSI ({period})")
+        ax1.legend()
+        ax1.grid(True)
+
+        # 2) 거래량
+        ax2.bar(hist.index, hist["Volume"], color="steelblue", alpha=0.6)
+        ax2.set_ylabel("Volume")
+        ax2.grid(True)
+
+        # 3) RSI (14일)
+        ax3.plot(hist.index, hist["RSI14"], label="RSI(14)", color="purple")
+        ax3.axhline(70, color="red", linestyle="--", linewidth=0.8, label="Overbought (70)")
+        ax3.axhline(30, color="green", linestyle="--", linewidth=0.8, label="Oversold (30)")
+        ax3.set_ylim(0, 100)
+        ax3.set_ylabel("RSI")
+        ax3.legend(loc="upper left", fontsize="small")
+        ax3.grid(True)
+
+        plt.tight_layout()
         st.pyplot(fig)
     else:
         st.error("데이터를 찾을 수 없습니다. 티커 철자(예: AAPL, NVDA)를 확인해 주세요.")
@@ -57,17 +119,20 @@ with tab2:
         tickers = [t.strip().upper() for t in compare_input.split(",") if t.strip()]
         results = []
         for t in tickers:
-            t_info = yf.Ticker(t).info
+            try:
+                t_info = yf.Ticker(t).info or {}
+            except Exception:
+                t_info = {}
             results.append({
                 "Ticker": t,
                 "Name": t_info.get("shortName", "N/A"),
                 "Price ($)": t_info.get("currentPrice"),
-                "Market Cap ($B)": round(t_info.get("marketCap", 0) / 1_000_000_000, 1),
+                "Market Cap ($B)": round(t_info.get("marketCap", 0) / 1_000_000_000, 1) if t_info.get("marketCap") else None,
                 "PER": round(t_info.get("trailingPE"), 2) if t_info.get("trailingPE") else None,
                 "PBR": round(t_info.get("priceToBook"), 2) if t_info.get("priceToBook") else None,
-                "ROE (%)": round(t_info.get("returnOnEquity") * 100, 2) if t_info.get("returnOnEquity") else None,
+                "ROE (%)": round(t_info.get("returnOnEquity") * 100, 2) if t_info.get("returnOnEquity") is not None else None,
             })
-        df = pd.DataFrame(results).sort_values(by="Market Cap ($B)", ascending=False)
+        df = pd.DataFrame(results).sort_values(by="Market Cap ($B)", ascending=False, na_position="last")
         st.dataframe(df, use_container_width=True)
 
         csv = df.to_csv(index=False).encode("utf-8-sig")
@@ -135,21 +200,13 @@ with tab4:
         bt = hist[["Close"]].copy()
         bt["MA_Short"] = bt["Close"].rolling(window=short_win).mean()
         bt["MA_Long"] = bt["Close"].rolling(window=long_win).mean()
-
-        # 1) 일간 수익률 계산
         bt["Daily_Return"] = bt["Close"].pct_change()
-
-        # 2) 신호 생성 (단기선 > 장기선이면 1, 아니면 0)
         bt["Signal"] = (bt["MA_Short"] > bt["MA_Long"]).astype(int)
-
-        # 3) 하루 뒤 수익률에 신호 적용 (shift(1)로 미래 참조 방지)
         bt["Strategy_Return"] = bt["Daily_Return"] * bt["Signal"].shift(1)
 
-        # 4) 누적 수익률 계산 (초기 자산 1.0 기준)
         bt["Buy_Hold"] = (1 + bt["Daily_Return"].fillna(0)).cumprod()
         bt["Strategy"] = (1 + bt["Strategy_Return"].fillna(0)).cumprod()
 
-        # 최종 수익률(%) 카드 출력
         bh_pct = (bt["Buy_Hold"].iloc[-1] - 1) * 100
         st_pct = (bt["Strategy"].iloc[-1] - 1) * 100
 
@@ -157,7 +214,6 @@ with tab4:
         m1.metric("단순 보유 (Buy & Hold)", f"{bh_pct:.2f}%")
         m2.metric(f"이동평균선 전략 ({short_win}/{long_win}일)", f"{st_pct:.2f}%")
 
-        # 누적 자산 곡선 차트
         fig_bt, ax_bt = plt.subplots(figsize=(10, 4))
         ax_bt.plot(bt.index, bt["Buy_Hold"], label="Buy & Hold", color="gray")
         ax_bt.plot(bt.index, bt["Strategy"], label=f"MA Strategy ({short_win}/{long_win})", color="green")
@@ -167,3 +223,43 @@ with tab4:
         st.pyplot(fig_bt)
     else:
         st.warning("선택한 조회 기간이 장기 이동평균선보다 짧습니다. 왼쪽 사이드바에서 기간을 늘려 주세요 (예: 1y, 2y, 5y).")
+
+# ---------- [탭 5] 매출·순이익 추이 ----------
+with tab5:
+    st.subheader(f"{ticker_input} 연간 매출 & 순이익 추이")
+    st.caption("단위: 10억 달러 ($B)")
+
+    try:
+        fin = stock.financials
+    except Exception:
+        fin = pd.DataFrame()
+
+    if fin is not None and not fin.empty:
+        rev_row = fin.loc["Total Revenue"] if "Total Revenue" in fin.index else None
+        ni_row = fin.loc["Net Income"] if "Net Income" in fin.index else None
+
+        if rev_row is not None or ni_row is not None:
+            fin_df = pd.DataFrame()
+            if rev_row is not None:
+                fin_df["Revenue ($B)"] = rev_row / 1_000_000_000
+            if ni_row is not None:
+                fin_df["Net Income ($B)"] = ni_row / 1_000_000_000
+
+            # 오래된 연도 -> 최신 연도 순으로 정렬
+            fin_df = fin_df.sort_index()
+            fin_df.index = fin_df.index.strftime("%Y")
+
+            fig_fin, ax_fin = plt.subplots(figsize=(10, 4))
+            fin_df.plot(kind="bar", ax=ax_fin, color=["steelblue", "seagreen"])
+            ax_fin.set_title(f"{ticker_input} Annual Revenue & Net Income ($B)")
+            ax_fin.set_ylabel("Billion USD ($B)")
+            ax_fin.set_xlabel("Fiscal Year")
+            ax_fin.grid(axis="y")
+            plt.xticks(rotation=0)
+            st.pyplot(fig_fin)
+
+            st.dataframe(fin_df.round(2), use_container_width=True)
+        else:
+            st.info("이 종목의 매출/순이익 항목을 찾을 수 없습니다.")
+    else:
+        st.info("현재 야후 파이낸스에서 연간 재무제표 데이터를 가져오지 못했습니다.")
