@@ -1,265 +1,262 @@
 import datetime
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 import yfinance as yf
-import pandas as pd
-import matplotlib.pyplot as plt
+from plotly.subplots import make_subplots
 
-# 1. 웹페이지 기본 설정
 st.set_page_config(page_title="My AI Stock Analyst", layout="wide")
 st.title("My AI Stock Analyst 대시보드")
-st.write("미국 주식의 차트, RSI·거래량, 재무지표, 매출 추이, AI 프롬프트, 전략 백테스팅을 한곳에서 관리합니다.")
 
-# 2. 왼쪽 사이드바 설정 & 관심종목 빠른 선택
+
+# ---------- 데이터 (캐시: 야후 호출 제한 방지) ----------
+# 실패 시 예외를 그대로 내보내야 빈 결과가 캐시에 남지 않습니다.
+@st.cache_data(ttl=900)
+def load_history(ticker):
+    df = yf.Ticker(ticker).history(period="10y")
+    if df.empty:
+        raise ValueError("no data")
+    return df
+
+
+@st.cache_data(ttl=900)
+def load_info(ticker):
+    return yf.Ticker(ticker).info
+
+
+@st.cache_data(ttl=900)
+def load_news(ticker):
+    return yf.Ticker(ticker).news
+
+
+@st.cache_data(ttl=3600)
+def load_financials(ticker):
+    return yf.Ticker(ticker).financials
+
+
+def safe(func, ticker, default):
+    try:
+        result = func(ticker)
+        return default if result is None else result
+    except Exception:
+        return default
+
+
+# ---------- 지표 ----------
+def add_indicators(df):
+    df = df.copy()
+    close = df["Close"]
+    for n in (20, 60):
+        df[f"MA{n}"] = close.rolling(n).mean()
+    std = close.rolling(20).std()
+    df["BB_up"], df["BB_low"] = df["MA20"] + 2 * std, df["MA20"] - 2 * std
+    # RSI: Wilder 방식 (대부분의 증권사 차트와 같은 계열)
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    df["RSI"] = 100 - 100 / (1 + gain / loss)
+    df["MACD"] = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
+    df["MACD_sig"] = df["MACD"].ewm(span=9, adjust=False).mean()
+    return df
+
+
+def trim(df, period):
+    offsets = {"6mo": {"months": 6}, "1y": {"years": 1}, "2y": {"years": 2}, "5y": {"years": 5}}
+    return df[df.index >= df.index[-1] - pd.DateOffset(**offsets[period])]
+
+
+def stats(returns):
+    equity = (1 + returns).cumprod()
+    total = equity.iloc[-1] - 1
+    mdd = (equity / equity.cummax().clip(lower=1) - 1).min()
+    sharpe = returns.mean() / returns.std() * np.sqrt(252) if returns.std() > 0 else 0
+    return equity, total, mdd, sharpe
+
+
+def fmt(value, scale=1, suffix=""):
+    return "N/A" if value is None else f"{value * scale:,.2f}{suffix}"
+
+
+# ---------- 사이드바 ----------
 st.sidebar.header("분석 설정")
+st.session_state.setdefault("ticker", "AAPL")
 
-# 세션 상태로 현재 선택된 티커 기억 (버튼 클릭과 직접 입력 모두 지원)
-if "selected_ticker" not in st.session_state:
-    st.session_state.selected_ticker = "AAPL"
 
-st.sidebar.caption("관심종목 빠른 선택")
-watchlist = ["AAPL", "MSFT", "NVDA", "GOOGL", "TSLA", "AMZN"]
-w_cols = st.sidebar.columns(3)
-for i, sym in enumerate(watchlist):
-    if w_cols[i % 3].button(sym, use_container_width=True):
-        st.session_state.selected_ticker = sym
+def pick(symbol):
+    st.session_state.ticker = symbol
 
-ticker_input = st.sidebar.text_input(
-    "단일 종목 티커 직접 입력",
-    value=st.session_state.selected_ticker
-).upper().strip()
-st.session_state.selected_ticker = ticker_input
 
-period = st.sidebar.selectbox("조회 기간 선택", ["6mo", "1y", "2y", "5y"], index=1)
+cols = st.sidebar.columns(3)
+for i, sym in enumerate(["AAPL", "MSFT", "NVDA", "GOOGL", "TSLA", "AMZN"]):
+    cols[i % 3].button(sym, on_click=pick, args=(sym,), width="stretch")
 
-# 3. 탭 5개 만들기
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
-    "차트 & 지표",
-    "기업 비교 표",
-    "최신 뉴스 & AI 프롬프트",
-    "전략 백테스팅",
-    "매출·순이익 추이"
-])
+ticker = st.sidebar.text_input("티커 직접 입력", key="ticker").upper().strip()
+period = st.sidebar.selectbox("조회 기간", ["6mo", "1y", "2y", "5y"], index=1)
+if st.sidebar.button("데이터 새로고침", width="stretch"):
+    st.cache_data.clear()
 
-# 공통 데이터 불러오기 (오류 방어)
-stock = yf.Ticker(ticker_input)
-hist = pd.DataFrame()
-info = {}
-try:
-    hist = stock.history(period=period)
-except Exception:
-    pass
-try:
-    info = stock.info or {}
-except Exception:
-    pass
+full = safe(load_history, ticker, pd.DataFrame())
+if full.empty:
+    st.error("주가 데이터를 가져오지 못했습니다. 티커 철자를 확인하거나 잠시 후 새로고침해 주세요.")
+    st.stop()
 
-# RSI(14일) 계산 함수
-def calculate_rsi(series, window=14):
-    delta = series.diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-    avg_gain = gain.rolling(window=window).mean()
-    avg_loss = loss.rolling(window=window).mean()
-    rs = avg_gain / avg_loss.replace(0, pd.NA)
-    return 100 - (100 / (1 + rs))
+full = add_indicators(full)  # 전체 기간으로 계산 후 잘라야 이동평균선이 처음부터 보임
+hist = trim(full, period)
+info = safe(load_info, ticker, {})
 
-# ---------- [탭 1] 단일 종목 차트, 거래량 & RSI ----------
+tab1, tab2, tab3, tab4, tab5 = st.tabs(
+    ["차트 & 지표", "기업 비교", "뉴스 & AI 프롬프트", "전략 백테스팅", "매출·순이익"])
+
+# ---------- 탭 1: 차트 ----------
 with tab1:
-    if not hist.empty:
-        col1, col2, col3, col4 = st.columns(4)
-        col1.metric("현재 주가", f"${info.get('currentPrice', 'N/A')}")
-        col2.metric("PER", round(info["trailingPE"], 2) if info.get("trailingPE") else "N/A")
-        col3.metric("PBR", round(info["priceToBook"], 2) if info.get("priceToBook") else "N/A")
-        roe = info.get("returnOnEquity")
-        col4.metric("ROE", f"{roe * 100:.2f}%" if roe is not None else "N/A")
+    price = full["Close"].iloc[-1]
+    change = (price / full["Close"].iloc[-2] - 1) * 100 if len(full) > 1 else 0
+    m = st.columns(5)
+    m[0].metric("최근 주가", f"${price:,.2f}", f"{change:+.2f}%")
+    m[1].metric("PER", fmt(info.get("trailingPE")))
+    m[2].metric("PBR", fmt(info.get("priceToBook")))
+    m[3].metric("ROE", fmt(info.get("returnOnEquity"), 100, "%"))
+    year = trim(full, "1y")
+    low, high = year["Low"].min(), year["High"].max()
+    m[4].metric("52주 범위 내 위치", f"{(price - low) / (high - low) * 100:.0f}%" if high > low else "N/A")
 
-        hist["MA20"] = hist["Close"].rolling(window=20).mean()
-        hist["MA60"] = hist["Close"].rolling(window=60).mean()
-        hist["RSI14"] = calculate_rsi(hist["Close"], window=14)
+    fig = make_subplots(rows=4, cols=1, shared_xaxes=True, vertical_spacing=0.03,
+                        row_heights=[0.55, 0.13, 0.16, 0.16],
+                        subplot_titles=("주가 · 이동평균 · 볼린저밴드", "거래량", "RSI(14)", "MACD"))
+    x = hist.index
+    fig.add_trace(go.Candlestick(x=x, open=hist["Open"], high=hist["High"],
+                                 low=hist["Low"], close=hist["Close"], name="주가"), 1, 1)
+    for col in ["MA20", "MA60", "BB_up", "BB_low"]:
+        dash = "dot" if col.startswith("BB") else "solid"
+        fig.add_trace(go.Scatter(x=x, y=hist[col], name=col, line=dict(width=1, dash=dash)), 1, 1)
+    fig.add_trace(go.Bar(x=x, y=hist["Volume"], name="거래량"), 2, 1)
+    fig.add_trace(go.Scatter(x=x, y=hist["RSI"], name="RSI"), 3, 1)
+    fig.add_hline(y=70, line_dash="dash", line_color="red", row=3, col=1)
+    fig.add_hline(y=30, line_dash="dash", line_color="green", row=3, col=1)
+    fig.add_trace(go.Scatter(x=x, y=hist["MACD"], name="MACD"), 4, 1)
+    fig.add_trace(go.Scatter(x=x, y=hist["MACD_sig"], name="Signal"), 4, 1)
+    fig.update_layout(height=850, xaxis_rangeslider_visible=False, hovermode="x unified")
+    st.plotly_chart(fig, width="stretch")
 
-        # 주가 + 거래량 + RSI 3단 차트
-        fig, (ax1, ax2, ax3) = plt.subplots(
-            3, 1, figsize=(10, 8), sharex=True,
-            gridspec_kw={"height_ratios": [3, 1, 1]}
-        )
-
-        # 1) 주가 및 이동평균선
-        ax1.plot(hist.index, hist["Close"], label="Close", color="black")
-        ax1.plot(hist.index, hist["MA20"], label="MA20", color="blue", linestyle="--")
-        ax1.plot(hist.index, hist["MA60"], label="MA60", color="red", linestyle="--")
-        ax1.set_title(f"{ticker_input} Price, Volume & RSI ({period})")
-        ax1.legend()
-        ax1.grid(True)
-
-        # 2) 거래량
-        ax2.bar(hist.index, hist["Volume"], color="steelblue", alpha=0.6)
-        ax2.set_ylabel("Volume")
-        ax2.grid(True)
-
-        # 3) RSI (14일)
-        ax3.plot(hist.index, hist["RSI14"], label="RSI(14)", color="purple")
-        ax3.axhline(70, color="red", linestyle="--", linewidth=0.8, label="Overbought (70)")
-        ax3.axhline(30, color="green", linestyle="--", linewidth=0.8, label="Oversold (30)")
-        ax3.set_ylim(0, 100)
-        ax3.set_ylabel("RSI")
-        ax3.legend(loc="upper left", fontsize="small")
-        ax3.grid(True)
-
-        plt.tight_layout()
-        st.pyplot(fig)
-    else:
-        st.error("데이터를 찾을 수 없습니다. 티커 철자(예: AAPL, NVDA)를 확인해 주세요.")
-
-# ---------- [탭 2] 여러 기업 비교 표 ----------
+# ---------- 탭 2: 비교 ----------
 with tab2:
-    st.subheader("주요 기업 핵심 지표 비교")
-    compare_input = st.text_input("비교할 티커를 쉼표(,)로 구분해 입력", "AAPL, MSFT, NVDA, GOOGL")
+    raw = st.text_input("비교할 티커 (쉼표로 구분)", "AAPL, MSFT, NVDA, GOOGL")
+    if st.toggle("비교 보기"):
+        rows, prices = [], {}
+        for t in dict.fromkeys(s.strip().upper() for s in raw.split(",") if s.strip()):
+            data = safe(load_history, t, pd.DataFrame())
+            if data.empty:
+                st.warning(f"{t}: 데이터를 가져오지 못해 제외했습니다.")
+                continue
+            d = safe(load_info, t, {})
+            close = trim(data, period)["Close"]
+            close.index = close.index.date  # 거래소 시간대가 달라도 날짜로 맞춤
+            prices[t] = close
+            cap, roe = d.get("marketCap"), d.get("returnOnEquity")
+            rows.append({"Ticker": t, "Name": d.get("shortName"),
+                         "Market Cap (B)": cap / 1e9 if cap else None,
+                         "PER": d.get("trailingPE"), "PBR": d.get("priceToBook"),
+                         "ROE (%)": roe * 100 if roe is not None else None,
+                         "기간 수익률 (%)": (close.iloc[-1] / close.iloc[0] - 1) * 100})
+        if rows:
+            table = pd.DataFrame(rows).round(2)
+            st.dataframe(table, width="stretch", hide_index=True)
+            st.download_button("CSV 다운로드", table.to_csv(index=False).encode("utf-8-sig"),
+                               f"stock_comparison_{datetime.date.today()}.csv", "text/csv")
+            # 모두 데이터가 있는 첫 날 = 100
+            norm = pd.DataFrame(prices).sort_index().ffill().dropna()
+            if not norm.empty:
+                st.subheader("상대 성과 (시작일 = 100)")
+                st.line_chart(norm / norm.iloc[0] * 100)
 
-    if st.button("비교 표 생성"):
-        tickers = [t.strip().upper() for t in compare_input.split(",") if t.strip()]
-        results = []
-        for t in tickers:
-            try:
-                t_info = yf.Ticker(t).info or {}
-            except Exception:
-                t_info = {}
-            results.append({
-                "Ticker": t,
-                "Name": t_info.get("shortName", "N/A"),
-                "Price ($)": t_info.get("currentPrice"),
-                "Market Cap ($B)": round(t_info.get("marketCap", 0) / 1_000_000_000, 1) if t_info.get("marketCap") else None,
-                "PER": round(t_info.get("trailingPE"), 2) if t_info.get("trailingPE") else None,
-                "PBR": round(t_info.get("priceToBook"), 2) if t_info.get("priceToBook") else None,
-                "ROE (%)": round(t_info.get("returnOnEquity") * 100, 2) if t_info.get("returnOnEquity") is not None else None,
-            })
-        df = pd.DataFrame(results).sort_values(by="Market Cap ($B)", ascending=False, na_position="last")
-        st.dataframe(df, use_container_width=True)
-
-        csv = df.to_csv(index=False).encode("utf-8-sig")
-        st.download_button("비교 표 CSV 다운로드", csv, f"stock_comparison_{datetime.date.today()}.csv", "text/csv")
-
-# ---------- [탭 3] 최신 뉴스 & AI 분석 프롬프트 ----------
+# ---------- 탭 3: 뉴스 & 프롬프트 ----------
 with tab3:
-    st.subheader(f"{ticker_input} 최신 뉴스")
-    news_list = []
-    try:
-        news_list = stock.news or []
-    except Exception:
-        st.warning("현재 야후 파이낸스 뉴스 서버에 연결할 수 없어 뉴스는 생략하고 진행합니다.")
+    st.subheader(f"{ticker} 최신 뉴스")
+    titles = []
+    for item in safe(load_news, ticker, [])[:5]:
+        content = item.get("content") or item
+        title = content.get("title", "제목 없음")
+        link = (content.get("canonicalUrl") or {}).get("url") or item.get("link")
+        titles.append(title)
+        st.markdown(f"- [{title}]({link})" if link else f"- {title}")
+    if not titles:
+        st.info("가져올 수 있는 뉴스가 없습니다.")
 
-    news_titles = []
-    if news_list:
-        for item in news_list[:5]:
-            content = item.get("content", item)
-            title = content.get("title", "제목 없음")
-            url_info = content.get("canonicalUrl")
-            link = url_info.get("url", "") if isinstance(url_info, dict) else item.get("link", "")
+    last = hist.iloc[-1]
+    headlines = "\n".join(f"- {t}" for t in titles) or "- 수집된 뉴스 없음"
+    prompt = f"""아래는 {datetime.date.today()} 조회한 {ticker} ({info.get('shortName', 'N/A')}) 데이터야.
+확정적인 매수/매도 추천 없이 초보 투자자가 이해하게 설명해 줘.
+1. 재무지표로 본 기업 특징 (업종 특성 고려)
+2. 기술적 지표가 말해주는 것과 그 한계
+3. 뉴스 제목별 긍정/부정/중립 포인트
+4. 가장 강한 반대 논리(리스크)와 추가 확인할 것 2가지
 
-            news_titles.append(title)
-            if link:
-                st.markdown(f"- [{title}]({link})")
-            else:
-                st.markdown(f"- {title}")
-    else:
-        st.info("가져올 수 있는 최신 뉴스가 없습니다.")
+[데이터]
+- 업종: {info.get('sector', 'N/A')}
+- 최근 주가: ${price:.2f}
+- PER: {fmt(info.get('trailingPE'))} / PBR: {fmt(info.get('priceToBook'))} / ROE: {fmt(info.get('returnOnEquity'), 100, '%')}
+- RSI: {last['RSI']:.1f} / MA20: {last['MA20']:.2f} / MA60: {last['MA60']:.2f}
+- MACD: {last['MACD']:.2f} (Signal {last['MACD_sig']:.2f})
 
-    st.divider()
-    st.subheader("무료 AI(ChatGPT / Gemini) 분석용 프롬프트")
-    today = datetime.date.today().strftime("%Y-%m-%d")
-    headlines_text = "\n".join([f"- {t}" for t in news_titles]) if news_titles else "- 수집된 뉴스 없음"
+[뉴스 제목]
+{headlines}"""
+    st.subheader("AI 분석용 프롬프트")
+    st.code(prompt, language="text")
 
-    ai_prompt = f"""아래는 {today} 기준 {ticker_input} ({info.get('shortName', 'N/A')})의 실제 데이터와 최신 뉴스 제목이야.
-초보 투자자가 이해할 수 있도록 다음 3가지를 정리해 줘.
-(주의: 확정적인 매수/매도 추천은 하지 말고, 객관적인 지표와 뉴스 해석 위주로 설명해 줘.)
-
-1. 현재 재무지표(PER, PBR, ROE)를 바탕으로 본 기업 특징 요약
-2. 아래 최신 뉴스 제목들이 주가에 긍정적/부정적/중립적으로 작용할 수 있는 포인트
-3. 투자 판단 전에 추가로 확인해야 할 핵심 체크포인트 2가지
-
-[실제 재무 데이터]
-- 현재 주가: ${info.get('currentPrice', 'N/A')}
-- PER: {info.get('trailingPE', 'N/A')}
-- PBR: {info.get('priceToBook', 'N/A')}
-- ROE: {f"{info['returnOnEquity'] * 100:.2f}%" if info.get('returnOnEquity') is not None else 'N/A'}
-
-[최신 뉴스 제목]
-{headlines_text}"""
-
-    st.code(ai_prompt, language="text")
-
-# ---------- [탭 4] 이동평균선 전략 백테스팅 ----------
+# ---------- 탭 4: 백테스팅 ----------
 with tab4:
-    st.subheader(f"{ticker_input} 이동평균선 전략 백테스팅 ({period})")
-    st.caption("규칙: 단기선 > 장기선이면 보유(1), 아니면 현금 대기(0). 수수료·세금 미반영 단순 학습용입니다.")
+    st.caption("신호 다음 날부터 수익률 반영. 세금·환율 미반영, 현금 이자 0%인 학습용입니다.")
+    c1, c2, c3 = st.columns(3)
+    strategy = c1.selectbox("전략", ["이동평균 교차", "RSI 역추세", "MACD 교차"])
+    cost = c2.number_input("매매 1회 비용 (%)", 0.0, 2.0, 0.1, 0.05) / 100
 
-    c1, c2 = st.columns(2)
-    short_win = c1.number_input("단기 이동평균선(일)", min_value=5, max_value=50, value=20)
-    long_win = c2.number_input("장기 이동평균선(일)", min_value=20, max_value=200, value=60)
-
-    if not hist.empty and len(hist) > long_win:
-        bt = hist[["Close"]].copy()
-        bt["MA_Short"] = bt["Close"].rolling(window=short_win).mean()
-        bt["MA_Long"] = bt["Close"].rolling(window=long_win).mean()
-        bt["Daily_Return"] = bt["Close"].pct_change()
-        bt["Signal"] = (bt["MA_Short"] > bt["MA_Long"]).astype(int)
-        bt["Strategy_Return"] = bt["Daily_Return"] * bt["Signal"].shift(1)
-
-        bt["Buy_Hold"] = (1 + bt["Daily_Return"].fillna(0)).cumprod()
-        bt["Strategy"] = (1 + bt["Strategy_Return"].fillna(0)).cumprod()
-
-        bh_pct = (bt["Buy_Hold"].iloc[-1] - 1) * 100
-        st_pct = (bt["Strategy"].iloc[-1] - 1) * 100
-
-        m1, m2 = st.columns(2)
-        m1.metric("단순 보유 (Buy & Hold)", f"{bh_pct:.2f}%")
-        m2.metric(f"이동평균선 전략 ({short_win}/{long_win}일)", f"{st_pct:.2f}%")
-
-        fig_bt, ax_bt = plt.subplots(figsize=(10, 4))
-        ax_bt.plot(bt.index, bt["Buy_Hold"], label="Buy & Hold", color="gray")
-        ax_bt.plot(bt.index, bt["Strategy"], label=f"MA Strategy ({short_win}/{long_win})", color="green")
-        ax_bt.set_title(f"{ticker_input} Cumulative Return (Start = 1.0)")
-        ax_bt.legend()
-        ax_bt.grid(True)
-        st.pyplot(fig_bt)
+    close = full["Close"]
+    if strategy == "이동평균 교차":
+        short = c3.number_input("단기 (일)", 5, 50, 20)
+        long = c3.number_input("장기 (일)", 20, 200, 60)
+        if short >= long:
+            st.warning("단기는 장기보다 작아야 합니다.")
+        signal = (close.rolling(short).mean() > close.rolling(long).mean()).astype(float)
+    elif strategy == "RSI 역추세":
+        buy = c3.number_input("매수: RSI 이하", 10, 45, 30)
+        sell = c3.number_input("매도: RSI 이상", 55, 90, 70)
+        signal = pd.Series(np.nan, index=full.index)
+        signal[full["RSI"] <= buy] = 1.0
+        signal[full["RSI"] >= sell] = 0.0
+        signal = signal.ffill().fillna(0)
     else:
-        st.warning("선택한 조회 기간이 장기 이동평균선보다 짧습니다. 왼쪽 사이드바에서 기간을 늘려 주세요 (예: 1y, 2y, 5y).")
+        signal = (full["MACD"] > full["MACD_sig"]).astype(float)
 
-# ---------- [탭 5] 매출·순이익 추이 ----------
+    position = signal.shift(1).fillna(0)
+    bt = pd.DataFrame({"ret": close.pct_change(), "pos": position}).loc[hist.index[1:]]
+    trades = bt["pos"].diff()
+    trades.iloc[0] = bt["pos"].iloc[0]  # 시작부터 보유하면 첫 매수 비용 반영
+    trades = trades.abs()
+
+    results = {"단순 보유": stats(bt["ret"]),
+               strategy: stats(bt["ret"] * bt["pos"] - trades * cost)}
+    for col, (name, (_, total, mdd, sharpe)) in zip(st.columns(2), results.items()):
+        col.subheader(name)
+        col.metric("누적 수익률", f"{total:.2%}")
+        col.metric("최대 낙폭 (MDD)", f"{mdd:.2%}")
+        col.metric("샤프지수 (무위험 0%)", f"{sharpe:.2f}")
+    st.write(f"매매 횟수: {int(trades.sum())}회 · 시장 참여 비중: {bt['pos'].mean():.0%}")
+    st.line_chart(pd.DataFrame({name: r[0] for name, r in results.items()}))
+
+# ---------- 탭 5: 재무 추이 ----------
 with tab5:
-    st.subheader(f"{ticker_input} 연간 매출 & 순이익 추이")
-    st.caption("단위: 10억 달러 ($B)")
-
-    try:
-        fin = stock.financials
-    except Exception:
-        fin = pd.DataFrame()
-
-    if fin is not None and not fin.empty:
-        rev_row = fin.loc["Total Revenue"] if "Total Revenue" in fin.index else None
-        ni_row = fin.loc["Net Income"] if "Net Income" in fin.index else None
-
-        if rev_row is not None or ni_row is not None:
-            fin_df = pd.DataFrame()
-            if rev_row is not None:
-                fin_df["Revenue ($B)"] = rev_row / 1_000_000_000
-            if ni_row is not None:
-                fin_df["Net Income ($B)"] = ni_row / 1_000_000_000
-
-            # 오래된 연도 -> 최신 연도 순으로 정렬
-            fin_df = fin_df.sort_index()
-            fin_df.index = fin_df.index.strftime("%Y")
-
-            fig_fin, ax_fin = plt.subplots(figsize=(10, 4))
-            fin_df.plot(kind="bar", ax=ax_fin, color=["steelblue", "seagreen"])
-            ax_fin.set_title(f"{ticker_input} Annual Revenue & Net Income ($B)")
-            ax_fin.set_ylabel("Billion USD ($B)")
-            ax_fin.set_xlabel("Fiscal Year")
-            ax_fin.grid(axis="y")
-            plt.xticks(rotation=0)
-            st.pyplot(fig_fin)
-
-            st.dataframe(fin_df.round(2), use_container_width=True)
-        else:
-            st.info("이 종목의 매출/순이익 항목을 찾을 수 없습니다.")
+    fin = safe(load_financials, ticker, pd.DataFrame())
+    wanted = [r for r in ["Total Revenue", "Net Income"] if r in fin.index]
+    if not wanted:
+        st.info("연간 재무 데이터를 가져오지 못했습니다.")
     else:
-        st.info("현재 야후 파이낸스에서 연간 재무제표 데이터를 가져오지 못했습니다.")
+        df = fin.loc[wanted].T.astype(float).sort_index().dropna(how="all") / 1e9
+        df.index = df.index.strftime("%Y")
+        currency = info.get("financialCurrency", "보고 통화")
+        st.subheader(f"{ticker} 연간 매출 & 순이익 (10억, {currency})")
+        st.bar_chart(df, stack=False)
+        if len(wanted) == 2:
+            df["순이익률 (%)"] = df["Net Income"] / df["Total Revenue"] * 100
+        st.dataframe(df.round(2), width="stretch")
