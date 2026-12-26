@@ -4,3 +4,4 @@ numpy>=1.26.0
 pandas>=2.1.0
 plotly>=5.24.0
 yfinance>=0.2.50
+matplotlib
